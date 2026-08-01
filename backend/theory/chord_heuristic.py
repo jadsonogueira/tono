@@ -60,6 +60,38 @@ def _tone_index(pc: int, tones: List[int]) -> int:
     return -1
 
 
+def _signed_step(a: int, b: int) -> int:
+    """Menor distância direcionada de a até b em semitons, no círculo de 12
+    pitch-classes (intervalo em -6..5)."""
+    return (b - a + 6) % 12 - 6
+
+
+def _classify_nonchord(notes: Sequence["BarNote"], i: int) -> str:
+    """Classifica a nota fora do acorde em `notes[i]` como nota de passagem
+    ou bordadura, usando só os vizinhos dentro do mesmo compasso (única
+    informação disponível em tempo real).
+
+    - Passagem: aproximada e abandonada por grau conjunto na mesma direção.
+    - Bordadura: aproximada e abandonada por grau conjunto, voltando perto
+      da nota anterior (movimento de ida-e-volta).
+    Sem os dois vizinhos (borda do compasso), não classifica.
+    """
+    if i <= 0 or i >= len(notes) - 1:
+        return ""
+    prev_pc = notes[i - 1].pitch_class
+    pc = notes[i].pitch_class
+    next_pc = notes[i + 1].pitch_class
+    step_in = _signed_step(prev_pc, pc)
+    step_out = _signed_step(pc, next_pc)
+    if abs(step_in) not in (1, 2) or abs(step_out) not in (1, 2):
+        return ""
+    if (step_in > 0) == (step_out > 0):
+        return "passing"
+    if abs(_signed_step(prev_pc, next_pc)) <= 1:
+        return "neighbor"
+    return ""
+
+
 def _extension_weight(pc: int, root_pc: int, quality: str) -> float:
     """Peso para extensões comuns (9ª, 11ª, 13ª) que não são tríade/7ª.
 
@@ -86,12 +118,17 @@ def score_chord(chord: Chord, notes: Sequence[BarNote]) -> float:
     Fundamental e terça valem mais; tempo forte e nota longa também.
     A 7ª é pontuada como tom de acorde (peso intermediário).
     Extensões (9ª, 11ª, 13ª) recebem peso menor mas positivo.
+    Notas fora do acorde que se encaixam no padrão clássico de nota de
+    passagem/bordadura (aproximada e abandonada por grau conjunto) quase não
+    penalizam — são esperadas pela melodia, não pelo acorde (teoria de
+    non-chord tones; ver Wikipedia "Nonchord tone" e a literatura de redução
+    melódica estatística). O resto continua penalizado normalmente.
     """
     tones = chord.tones
     root_pc = chord.root_pc
 
     total = 0.0
-    for n in notes:
+    for i, n in enumerate(notes):
         # peso base: duração, dobrado no tempo forte
         w = n.duration * (2.0 if n.strong_beat else 1.0)
         pc = n.pitch_class % 12
@@ -99,13 +136,21 @@ def score_chord(chord: Chord, notes: Sequence[BarNote]) -> float:
         idx = _tone_index(pc, tones)
         if idx >= 0:
             total += w * _TONE_WEIGHTS[idx]
+            continue
+
+        ext_w = _extension_weight(pc, root_pc, chord.quality)
+        if ext_w > 0:
+            total += w * ext_w
+            continue
+
+        kind = _classify_nonchord(notes, i)
+        if kind:
+            # passagem/bordadura: desconto pequeno (maior se em tempo forte,
+            # onde a nota é mais "exposta" e menos gratuita harmonicamente).
+            total -= w * (0.15 if n.strong_beat else 0.05)
         else:
-            ext_w = _extension_weight(pc, root_pc, chord.quality)
-            if ext_w > 0:
-                total += w * ext_w
-            else:
-                # nota completamente fora do acorde: penalidade leve
-                total -= w * 0.3
+            # nota completamente fora do acorde, sem explicação melódica
+            total -= w * 0.3
     return total
 
 

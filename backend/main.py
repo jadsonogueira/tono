@@ -29,7 +29,8 @@ from .audio.buffer import RingBuffer
 from .audio.pitch import PitchDetector, SR
 from .audio.stabilize import Stabilizer
 from .llm.deepseek_client import DeepSeekClient
-from .theory.chord_heuristic import BarNote, best_chord
+from .theory import viterbi
+from .theory.chord_heuristic import BarNote, best_chord, score_chord
 from .theory.harmonic_field import Chord, build_expanded_field, build_field
 from .theory.key import KeyDetector
 from .theory.notes import note_name
@@ -39,6 +40,11 @@ PITCH_WINDOW = 3072      # amostras analisadas por passo (~192 ms)
 BEATS_PER_BAR = 4
 DEFAULT_BPM = 90
 KEY_REEVAL_S = 1.0       # reavalia o tom a cada N segundos
+# Nº de reavaliações consecutivas em que um tom candidato precisa vencer
+# antes de o app efetivamente trocar de tom (campo + memória de progressão).
+# Evita "piscar" de tom por ruído da correlação perto da 1ª detecção; a troca
+# só é instantânea a primeiríssima vez (quando ainda não há tom nenhum).
+KEY_SWITCH_CONFIRMATIONS = 2
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -119,10 +125,14 @@ class Session:
         self.total_samples = 0
 
         self.field: List[Chord] = []
-        self.field_expanded: List[Chord] = []  # diatônico + dominantes secundárias
+        self.field_expanded: List[Chord] = []  # diatônico + dominantes secundárias/emprestados
         self.field_key: Optional[str] = None
         self.last_key_eval = 0.0
         self.predictor = ChordPredictor()
+        # Histerese de troca de tom: só troca depois de N reavaliações
+        # seguidas concordando no mesmo tom (ver KEY_SWITCH_CONFIRMATIONS).
+        self._key_candidate: Optional[str] = None
+        self._key_candidate_streak: int = 0
 
         # Parâmetros ajustáveis ao vivo pela UI (ver apply_config).
         self.beats_per_bar = BEATS_PER_BAR
@@ -138,6 +148,13 @@ class Session:
         self.finalized_bars: set[int] = set()
         self.last_sent_pc: Optional[int] = None
         self.prev_chord: Optional[Chord] = None  # acorde do compasso anterior
+
+        # Suavização por Viterbi: janela deslizante de compassos diatônicos
+        # ainda "em aberto" (aguardando confirmação por contexto futuro).
+        self.viterbi_window = 4
+        self._emission_history: Dict[int, List[float]] = {}
+        self._sent_degree: Dict[int, int] = {}
+        self._llm_refined_bars: set[int] = set()
 
         # Conexão encerrada: impede tarefas atrasadas de escreverem no socket.
         self.closed = False
@@ -183,6 +200,18 @@ class Session:
         if "keyDecay" in cfg:
             try:
                 self.key.decay = max(0.0, min(0.1, float(cfg["keyDecay"])))
+            except (ValueError, TypeError):
+                pass
+        if "keyProfile" in cfg and cfg["keyProfile"] in ("krumhansl", "temperley"):
+            self.key.set_profile(cfg["keyProfile"])
+        if "phraseLen" in cfg:
+            try:
+                self.predictor.phrase_len = max(0, min(16, int(cfg["phraseLen"])))
+            except (ValueError, TypeError):
+                pass
+        if "viterbiWindow" in cfg:
+            try:
+                self.viterbi_window = max(2, min(8, int(cfg["viterbiWindow"])))
             except (ValueError, TypeError):
                 pass
         if "deepseekOn" in cfg:
@@ -270,20 +299,40 @@ class Session:
         await self.send(est.to_dict())
 
         key_id = f"{est.tonic}-{est.mode}"
-        if key_id != self.field_key:
-            self.field_key = key_id
-            self.field = build_field(est.tonic_pc, est.mode)
-            self.field_expanded = build_expanded_field(est.tonic_pc, est.mode)
-            print(f"[tono] tom detectado: {est.tonic} {est.mode} "
-                  f"(confiança {est.confidence:.0%}) em t={t:.1f}s", flush=True)
-            # graus romanos mudam de sentido ao modular: zera a memória de transição
-            self.predictor.reset(est.mode)
-            await self.send({
-                "type": "field",
-                "tonic": est.tonic,
-                "mode": est.mode,
-                "chords": [c.to_dict() for c in self.field],
-            })
+        if key_id == self.field_key:
+            self._key_candidate = None
+            self._key_candidate_streak = 0
+            return
+
+        # Histerese: exige confirmação em reavaliações seguidas antes de
+        # trocar (menos a 1ª detecção, que deve reagir rápido). Sem isso, uma
+        # correlação que oscila perto do 2º colocado troca o campo harmônico
+        # e reseta a memória de progressão a cada segundo.
+        if key_id == self._key_candidate:
+            self._key_candidate_streak += 1
+        else:
+            self._key_candidate = key_id
+            self._key_candidate_streak = 1
+
+        first_detection = self.field_key is None
+        if not first_detection and self._key_candidate_streak < KEY_SWITCH_CONFIRMATIONS:
+            return
+
+        self.field_key = key_id
+        self._key_candidate = None
+        self._key_candidate_streak = 0
+        self.field = build_field(est.tonic_pc, est.mode)
+        self.field_expanded = build_expanded_field(est.tonic_pc, est.mode)
+        print(f"[tono] tom detectado: {est.tonic} {est.mode} "
+              f"(confiança {est.confidence:.0%}) em t={t:.1f}s", flush=True)
+        # graus romanos mudam de sentido ao modular: zera a memória de transição
+        self.predictor.reset(est.mode)
+        await self.send({
+            "type": "field",
+            "tonic": est.tonic,
+            "mode": est.mode,
+            "chords": [c.to_dict() for c in self.field],
+        })
 
     async def _maybe_finalize_bars(self, t: float) -> None:
         # Sem campo ainda? Não marca nada como finalizado — assim que o tom
@@ -306,7 +355,7 @@ class Session:
         notes = self.bar_notes.get(bar, [])
         # Usa campo expandido e bônus de progressão para melhor precisão
         chord_field = self.field_expanded if self.field_expanded else self.field
-        bonus = self.predictor.progression_bonus(self.field)
+        bonus = self.predictor.progression_bonus(self.field, target_bar=bar)
         guess = best_chord(
             chord_field, notes,
             prev_chord=self.prev_chord,
@@ -316,15 +365,64 @@ class Session:
             return
         await self.send(guess.to_dict(bar))
 
-        # Aprende a transição (usa o grau no campo diatônico, não expandido)
+        # Aprende a transição (usa o grau no campo diatônico, não expandido).
+        # Acordes não-diatônicos (dominante secundária, empréstimo modal) não
+        # têm grau no campo de 7 — não são aprendidos como Markov diatônico.
         diatonic_deg = degree_of(self.field, guess.chord)
-        self.predictor.observe(diatonic_deg)
+        if diatonic_deg is not None:
+            self.predictor.observe(diatonic_deg)
         self.prev_chord = guess.chord
         await self._predict_next(bar, live=live)
 
         # refino assíncrono (não bloqueia)
         if live and self._ds_ready():
             asyncio.create_task(self._refine_bar(bar, notes, guess))
+
+        # Suavização por Viterbi: só para compassos com decisão diatônica
+        # (dominantes secundárias/empréstimos ficam fora do HMM de 7 estados).
+        if diatonic_deg is not None:
+            self._emission_history[bar] = [score_chord(c, notes) for c in self.field]
+            self._sent_degree[bar] = diatonic_deg
+            await self._maybe_smooth_window()
+
+    async def _maybe_smooth_window(self) -> None:
+        """Roda Viterbi sobre a janela de compassos diatônicos pendentes e,
+        se o resultado discordar do compasso mais antigo da janela, envia uma
+        correção — mesma mecânica de "provisório -> corrigido" já usada pelo
+        refino do DeepSeek, só que local e sem custo de rede.
+
+        Simplificação deliberada: a correção só atualiza o que é exibido; não
+        reescreve a contagem de Markov do preditor (que reflete a cadeia
+        gulosa original). Corrigir isso exigiria "desaprender" e reaprender
+        transições — deixado para uma iteração futura.
+        """
+        bars = sorted(self._emission_history.keys())
+        if len(bars) < self.viterbi_window:
+            return
+        window = bars[-self.viterbi_window:]
+        oldest_bar = window[0]
+
+        if oldest_bar not in self._llm_refined_bars:
+            emissions = [self._emission_history[b] for b in window]
+            trans = self.predictor.transition_matrix()
+            path = viterbi.decode(emissions, trans)
+            corrected_degree = path[0]
+            if corrected_degree != self._sent_degree.get(oldest_bar):
+                c = self.field[corrected_degree]
+                self._sent_degree[oldest_bar] = corrected_degree
+                await self.send({
+                    "type": "chord",
+                    "bar": oldest_bar,
+                    "cifra": c.symbol,
+                    "cifra7": c.symbol7,
+                    "roman": c.roman,
+                    "funcao": c.function,
+                    "sensacao": c.feel,
+                    "provisional": False,
+                    "justificativa": "suavizado por contexto (Viterbi)",
+                })
+
+        del self._emission_history[oldest_bar]
 
     def _ds_ready(self) -> bool:
         """DeepSeek ligado, conexão viva e sem chamada em voo."""
@@ -351,7 +449,13 @@ class Session:
         target = finalized_bar + 1
         # notas já cantadas no compasso-alvo (parciais) afinam a previsão
         partial = self.bar_notes.get(target, [])
-        preds = self.predictor.predict(self.field, partial_notes=partial, top_k=self.top_k)
+        # última nota do compasso que acabou de fechar: pista de tendência
+        # tonal (sensível/4ª) para quando ainda não há notas do compasso-alvo
+        prev_bar_notes = self.bar_notes.get(finalized_bar)
+        last_pc = prev_bar_notes[-1].pitch_class if prev_bar_notes else None
+        tonic_pc = self.field[0].root_pc if self.field else None
+        preds = self.predictor.predict(self.field, partial_notes=partial, top_k=self.top_k,
+                                        target_bar=target, last_pc=last_pc, tonic_pc=tonic_pc)
         if not preds:
             return
         await self.send({
@@ -383,6 +487,7 @@ class Session:
         for item in result:
             if item.get("indice") != bar:
                 continue
+            self._llm_refined_bars.add(bar)
             await self.send({
                 "type": "chord",
                 "bar": bar,
