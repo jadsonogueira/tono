@@ -59,6 +59,30 @@ DEFAULT_LAMBDA = 2.0
 DEFAULT_BETA = 1.5
 # Peso de bigramas (0 = só Markov 1ª ordem; maior = considera pares).
 DEFAULT_GAMMA = 0.5
+# Comprimento de frase padrão em compassos (pop/rock tende a frases de 4 ou 8
+# compassos). Usado só para reforçar a cadência V/vii°->I no início de uma
+# frase nova — uma aproximação simples, não detecção real de frase.
+DEFAULT_PHRASE_LEN = 4
+# Multiplicador aplicado à tônica quando o compasso-alvo inicia uma frase
+# nova e o acorde anterior tem função Dominante — cadências (V->I, vii°->I)
+# são muito mais previsíveis em fronteiras de frase do que no meio dela.
+DEFAULT_CADENCE_BOOST = 1.6
+# Graus com função "Dominante" nas tabelas acima (V e vii°/VII) — mesmos
+# índices em maior e em menor harmônica.
+_DOMINANT_DEGREES = {4, 6}
+# Força do viés de resolução melódica (0 = desliga).
+DEFAULT_DELTA = 0.4
+# Tendências clássicas de resolução por grau da escala (intervalo em
+# semitons acima da tônica -> intervalo do alvo de resolução), uma por modo.
+# A sensível (7ª maior) puxa para a tônica; a 4ª tende a "cair" na 3ª do
+# modo. É o mesmo princípio cognitivo por trás do modelo de
+# implicação-realização de Narmour (pequenos intervalos implicam
+# continuação previsível) aplicado ao caso mais estudado da teoria tonal:
+# tons de tendência (sensível e 4ª/subdominante).
+_RESOLUTION_TARGETS = {
+    "maior": {11: 0, 5: 4},
+    "menor": {11: 0, 5: 3},
+}
 
 
 @dataclass
@@ -80,15 +104,20 @@ class Prediction:
         }
 
 
-def degree_of(field: Sequence[Chord], chord: Chord) -> int:
-    """Índice do grau de `chord` dentro do campo (por identidade e depois valor)."""
+def degree_of(field: Sequence[Chord], chord: Chord) -> Optional[int]:
+    """Índice do grau de `chord` dentro do campo (por identidade e depois valor).
+
+    Retorna None se `chord` não é nenhum dos acordes do campo diatônico (ex.:
+    dominante secundária ou acorde emprestado) — importante para quem chama
+    não aprender/mapear esse acorde como se fosse um grau diatônico qualquer.
+    """
     for i, c in enumerate(field):
         if c is chord:
             return i
     for i, c in enumerate(field):
         if c.root_pc == chord.root_pc and c.quality == chord.quality:
             return i
-    return 0
+    return None
 
 
 class ChordPredictor:
@@ -96,11 +125,16 @@ class ChordPredictor:
 
     def __init__(self, mode: str = "maior",
                  lam: float = DEFAULT_LAMBDA, beta: float = DEFAULT_BETA,
-                 gamma: float = DEFAULT_GAMMA):
+                 gamma: float = DEFAULT_GAMMA, phrase_len: int = DEFAULT_PHRASE_LEN,
+                 cadence_boost: float = DEFAULT_CADENCE_BOOST,
+                 delta: float = DEFAULT_DELTA):
         self.mode = mode
         self.lam = lam       # velocidade de aprendizado do loop
         self.beta = beta     # influência da melodia emergente
         self.gamma = gamma   # peso dos bigramas (2ª ordem)
+        self.phrase_len = phrase_len
+        self.cadence_boost = cadence_boost
+        self.delta = delta   # força do viés de resolução melódica (sensível/4ª)
         # counts[from][to] — transições de grau vistas nesta música.
         self.counts = [[0.0] * 7 for _ in range(7)]
         # bigramas: counts of (prev_prev, prev) -> next
@@ -133,11 +167,38 @@ class ChordPredictor:
         table = HARMONIC_MINOR_TRANSITIONS if self.mode == "menor" else MAJOR_TRANSITIONS
         return list(table[degree])
 
-    def progression_bonus(self, field: Sequence[Chord]) -> Dict[int, float]:
+    def transition_matrix(self) -> List[List[float]]:
+        """Matriz 7x7 completa (prior + memória aprendida), para decodificação
+        Viterbi sobre uma janela de compassos (ver `theory/viterbi.py`)."""
+        table = HARMONIC_MINOR_TRANSITIONS if self.mode == "menor" else MAJOR_TRANSITIONS
+        return [
+            [table[i][j] + self.lam * self.counts[i][j] for j in range(7)]
+            for i in range(7)
+        ]
+
+    def _boost_cadence(self, base: List[float], target_bar: Optional[int]) -> List[float]:
+        """Reforça a resolução para a tônica (grau 0) quando o compasso-alvo
+        inicia uma frase nova e vem de um acorde de função Dominante.
+
+        Cadências (V->I, vii°->I) são muito mais previsíveis em fronteiras de
+        frase do que no meio dela — é a lógica de "preparação de cadência"
+        já citada no prompt do DeepSeek, aqui aplicada também na camada local.
+        """
+        if (target_bar is not None and self.phrase_len > 0
+                and target_bar % self.phrase_len == 0
+                and self.last_degree in _DOMINANT_DEGREES):
+            base = list(base)
+            base[0] *= self.cadence_boost
+        return base
+
+    def progression_bonus(
+        self, field: Sequence[Chord], target_bar: Optional[int] = None,
+    ) -> Dict[int, float]:
         """Bônus de consistência harmônica por grau (0..N-1) para a heurística.
 
         Retorna um dict degree -> peso (0..1), para ser usado como bônus no
         best_chord. Quanto mais provável a transição, maior o bônus.
+        `target_bar`, se informado, ativa o reforço de cadência de frase.
         """
         if self.last_degree is None or len(field) < 7:
             return {}
@@ -146,6 +207,7 @@ class ChordPredictor:
         learned = self.counts[self.last_degree]
         # Só considera os 7 diatônicos para o bônus
         base = [prior[d] + self.lam * learned[d] for d in range(7)]
+        base = self._boost_cadence(base, target_bar)
 
         mx = max(base) if base else 1.0
         if mx <= 0:
@@ -153,16 +215,38 @@ class ChordPredictor:
 
         return {d: min(1.0, base[d] / mx) for d in range(7) if base[d] > 0}
 
+    def _resolution_target_pc(self, tonic_pc: Optional[int], last_pc: Optional[int]) -> Optional[int]:
+        """Pitch-class que a última nota cantada "puxa" por tendência tonal
+        (sensível->tônica, 4ª->3ª), ou None se `last_pc` não é um tom de
+        tendência ou os dados não estão disponíveis."""
+        if tonic_pc is None or last_pc is None:
+            return None
+        interval = (last_pc - tonic_pc) % 12
+        table = _RESOLUTION_TARGETS["menor" if self.mode == "menor" else "maior"]
+        target_interval = table.get(interval)
+        if target_interval is None:
+            return None
+        return (tonic_pc + target_interval) % 12
+
     def predict(
         self,
         field: Sequence[Chord],
         partial_notes: Optional[Sequence[BarNote]] = None,
         top_k: int = 3,
+        target_bar: Optional[int] = None,
+        last_pc: Optional[int] = None,
+        tonic_pc: Optional[int] = None,
     ) -> List[Prediction]:
         """Retorna os `top_k` próximos acordes mais prováveis, ordenados.
 
         Sem acorde anterior observado, não há transição para prever: devolve [].
         `partial_notes` são as notas já cantadas no compasso-alvo (opcional).
+        `target_bar`, se informado, ativa o reforço de cadência de frase.
+        `last_pc`/`tonic_pc`, se informados, ativam o viés de resolução
+        melódica (sensível->tônica, 4ª->3ª) sobre os acordes que contêm o
+        tom de resolução esperado — útil quando ainda não há notas do
+        compasso-alvo (`partial_notes` vazio), pois usa a última nota já
+        cantada como pista da expectativa melódica.
         """
         if self.last_degree is None or len(field) < 7:
             return []
@@ -170,6 +254,7 @@ class ChordPredictor:
         prior = self._prior_row(self.last_degree)
         learned = self.counts[self.last_degree]
         base = [prior[d] + self.lam * learned[d] for d in range(7)]
+        base = self._boost_cadence(base, target_bar)
 
         # Bigramas (2ª ordem): pondera com transições do par anterior
         if self.gamma > 0 and self.prev_degree is not None:
@@ -187,6 +272,15 @@ class ChordPredictor:
             mx = max(mel)
             if mx > 0:
                 base = [base[d] * (1.0 + self.beta * mel[d] / mx) for d in range(7)]
+
+        # Viés de resolução melódica: reforça acordes que contêm o tom para
+        # onde a última nota cantada tende a resolver.
+        if self.delta > 0:
+            target_pc = self._resolution_target_pc(tonic_pc, last_pc)
+            if target_pc is not None:
+                for d in range(7):
+                    if any(t % 12 == target_pc for t in field[d].tones):
+                        base[d] *= (1.0 + self.delta)
 
         total = sum(base) or 1.0
         preds = [

@@ -6,7 +6,7 @@ Inclui suporte a menor harmônica e dominantes secundárias para melhor
 precisão em música real.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional
 
 from .notes import NOTE_NAMES
@@ -228,9 +228,38 @@ def build_secondary_dominants(tonic_pc: int, field: List[Chord]) -> List[Chord]:
     return secs
 
 
+def build_borrowed_chords(tonic_pc: int, mode: str) -> List[Chord]:
+    """Acordes emprestados do modo paralelo (empréstimo modal), comuns em
+    pop/rock: bIII, bVI e bVII de um tom maior.
+
+    Em corpus de harmonia de rock, bVII é o acorde mais comum depois de IV e
+    V (de Clercq & Temperley, "A Corpus Analysis of Rock Harmony", Popular
+    Music 30(1), 2011) — um caso que o campo diatônico puro não cobre.
+    Esses acordes são, literalmente, os graus III/VI/VII do menor natural
+    (eólio) na mesma tônica, então reaproveitamos `build_field` no modo
+    paralelo em vez de recalcular tríades à mão.
+    Só cobre o caso maior (o mais documentado no corpus); em tom menor os
+    empréstimos mais comuns (ex. IV maior/"Dorian borrowing") ficam para uma
+    iteração futura.
+    """
+    if mode != "maior":
+        return []
+    parallel_minor = build_field(tonic_pc, "menor", harmonic_minor=False)
+    wanted = {2: ("bIII", "empréstimo modal (eólio) — cor de rock/pop"),
+              5: ("bVI", "empréstimo modal (eólio) — cor de rock/pop"),
+              6: ("bVII", "empréstimo modal (mixolídio) — cor de rock/pop")}
+    out: List[Chord] = []
+    for degree, (roman, feel) in wanted.items():
+        c = parallel_minor[degree]
+        out.append(replace(c, roman=roman, function="Subdominante", feel=feel,
+                            diatonic=False, target_degree=None))
+    return out
+
+
 def build_expanded_field(tonic_pc: int, mode: str,
                          harmonic_minor: bool = True) -> List[Chord]:
-    """Campo harmônico expandido: diatônico + dominantes secundárias."""
+    """Campo harmônico expandido: diatônico + dominantes secundárias + empréstimos modais."""
     field = build_field(tonic_pc, mode, harmonic_minor=harmonic_minor)
     secs = build_secondary_dominants(tonic_pc, field)
-    return field + secs
+    borrowed = build_borrowed_chords(tonic_pc, mode)
+    return field + secs + borrowed

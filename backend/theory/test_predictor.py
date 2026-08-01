@@ -69,6 +69,40 @@ def test_reset_clears_memory():
     assert p.predict(field) == []
 
 
+def test_resolution_bias_leading_tone_favors_tonic():
+    # Depois do ii, o prior já favorece o V; mas se a última nota cantada foi
+    # a sensível (B, pc=11, em Dó maior) o acorde que a resolve (I, que
+    # contém C) deve ganhar reforço extra por tendência tonal.
+    field = build_field(0, "maior")
+    p = ChordPredictor("maior")
+    p.observe(1)  # ii
+    without_bias = p.predict(field, top_k=7, last_pc=None, tonic_pc=None)
+    with_bias = p.predict(field, top_k=7, last_pc=11, tonic_pc=0)
+    prob_c_without = next(x.prob for x in without_bias if x.chord.symbol == "C")
+    prob_c_with = next(x.prob for x in with_bias if x.chord.symbol == "C")
+    assert prob_c_with > prob_c_without, (
+        f"sensível deveria reforçar o I: sem viés={prob_c_without:.3f} "
+        f"com viés={prob_c_with:.3f}"
+    )
+
+
+def test_cadence_boost_at_phrase_start():
+    # Depois do V, sem target_bar (ou fora de fronteira de frase) a tônica já
+    # é a mais provável (prior forte). Em fronteira de frase (bar % 4 == 0) o
+    # reforço de cadência deve aumentar ainda mais a vantagem da tônica.
+    field = build_field(0, "maior")
+    p = ChordPredictor("maior")
+    p.observe(4)  # V
+    preds_normal = p.predict(field, top_k=7, target_bar=3)   # não é início de frase
+    preds_cadence = p.predict(field, top_k=7, target_bar=4)  # início de frase (4 % 4 == 0)
+    prob_normal = next(x.prob for x in preds_normal if x.chord.symbol == "C")
+    prob_cadence = next(x.prob for x in preds_cadence if x.chord.symbol == "C")
+    assert prob_cadence > prob_normal, (
+        f"cadência em fronteira de frase deveria reforçar o I: "
+        f"normal={prob_normal:.3f} cadência={prob_cadence:.3f}"
+    )
+
+
 def test_degree_of_roundtrip():
     field = build_field(7, "maior")  # Sol maior
     for i, c in enumerate(field):
