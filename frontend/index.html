@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tono — canto → cifra em tempo real</title>
+  <style>
+    :root {
+      --bg: #0e1116; --panel: #171b22; --line: #262c36;
+      --fg: #e6e9ef; --muted: #8b95a5; --accent: #6ee7b7; --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--fg);
+      font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+      padding: 24px; max-width: 960px; margin-inline: auto;
+    }
+    header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+    h1 { font-size: 22px; margin: 0; letter-spacing: .5px; }
+    h1 span { color: var(--accent); }
+    .sub { color: var(--muted); font-size: 13px; }
+    .controls { display: flex; align-items: center; gap: 14px; margin: 18px 0; flex-wrap: wrap; }
+    button {
+      background: var(--accent); color: #062018; border: 0; border-radius: 10px;
+      padding: 12px 22px; font-size: 16px; font-weight: 600; cursor: pointer;
+    }
+    button.stop { background: #f87171; color: #2a0808; }
+    label { color: var(--muted); font-size: 13px; }
+    input[type=number] {
+      width: 64px; background: var(--panel); color: var(--fg);
+      border: 1px solid var(--line); border-radius: 8px; padding: 8px;
+    }
+    .status { color: var(--muted); font-size: 13px; }
+    .status.ok { color: var(--accent); }
+    .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--line);
+      padding: 4px 8px; border-radius: 999px; }
+    .badge.on { color: var(--accent); border-color: var(--accent); }
+    .grid { display: grid; grid-template-columns: 1fr 2fr; gap: 16px; margin-top: 8px; }
+    .panel { background: var(--panel); border: 1px solid var(--line);
+      border-radius: 14px; padding: 18px; }
+    .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px;
+      color: var(--muted); margin: 0 0 12px; }
+    #note { font-size: 72px; font-weight: 700; text-align: center; min-height: 90px;
+      line-height: 90px; color: var(--accent); }
+    #key { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+    #key .tonic { font-size: 28px; font-weight: 700; }
+    #key .conf { font-size: 12px; color: var(--muted); }
+    #field { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip { background: #10141b; border: 1px solid var(--line); border-radius: 8px;
+      padding: 8px 10px; text-align: center; min-width: 56px; }
+    .chip b { display: block; font-size: 16px; }
+    .chip small { color: var(--muted); font-size: 11px; }
+    #bars { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 8px; min-height: 96px; }
+    .bar { flex: 0 0 auto; min-width: 84px; border-radius: 12px; padding: 12px;
+      display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); }
+    .bar.provisional { border-style: dashed; opacity: .85; }
+    .bar.confirmed { border-color: var(--accent); background: #0f1a16; }
+    .bar .idx { font-size: 11px; color: var(--muted); }
+    .bar .cif { font-size: 26px; font-weight: 700; }
+    .bar .why { font-size: 11px; color: var(--muted); }
+    /* Previsão do próximo acorde */
+    #predict { display: flex; align-items: stretch; gap: 12px; flex-wrap: wrap; min-height: 96px; }
+    .pred-main { flex: 0 0 auto; border-radius: 14px; padding: 14px 20px; min-width: 120px;
+      display: flex; flex-direction: column; gap: 4px; justify-content: center;
+      border: 2px solid var(--accent); background: #0f1a16; }
+    .pred-main .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; }
+    .pred-main .cif { font-size: 40px; font-weight: 800; color: var(--accent); line-height: 1.05; }
+    .pred-main .pct { font-size: 12px; color: var(--muted); }
+    /* Grau: acessório, no canto — a cifra continua sendo o destaque. */
+    .pred-main { position: relative; }
+    .pred-main .grau { position: absolute; top: 8px; right: 12px; font-size: 12px;
+      font-weight: 700; color: var(--muted); opacity: .75; letter-spacing: .5px; }
+    .pred-main .func { font-size: 11px; color: var(--muted); max-width: 200px; line-height: 1.35; }
+    .pred-main .func b { color: var(--accent); font-weight: 600; }
+    .pred-main.ds .func b { color: var(--warn); }
+    .pred-alt .a-grau { font-size: 10px; color: var(--muted); opacity: .7;
+      min-width: 26px; text-align: right; }
+    .bar { position: relative; }
+    .bar .grau { position: absolute; top: 6px; right: 8px; font-size: 10px;
+      color: var(--muted); opacity: .7; font-weight: 700; }
+    .pred-main.ds { border-color: var(--warn); }
+    .pred-main.ds .cif { color: var(--warn); }
+    .pred-alts { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+    .pred-alt { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+    .pred-alt .a-cif { font-weight: 700; min-width: 52px; }
+    .pred-alt .bar-bg { flex: 1 1 90px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+    .pred-alt .bar-fill { height: 100%; background: var(--muted); }
+    .pred-alt .a-pct { color: var(--muted); font-size: 12px; min-width: 34px; text-align: right; }
+    .pred-why { width: 100%; font-size: 11px; color: var(--muted); }
+    /* Painel de configurações */
+    details.settings { margin-top: 16px; background: var(--panel);
+      border: 1px solid var(--line); border-radius: 14px; padding: 4px 18px; }
+    details.settings > summary { cursor: pointer; list-style: none; padding: 14px 0;
+      font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+    details.settings > summary::-webkit-details-marker { display: none; }
+    details.settings > summary::before { content: "⚙ "; }
+    details.settings[open] > summary::before { content: "⚙ "; }
+    .cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 18px; padding: 6px 0 18px; }
+    .cfg { display: flex; flex-direction: column; gap: 6px; }
+    .cfg .top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .cfg .name { font-size: 13px; font-weight: 600; color: var(--fg); }
+    .cfg .val { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
+    .cfg input[type=range] { width: 100%; accent-color: var(--accent); }
+    .cfg select, .cfg input[type=number] { background: #10141b; color: var(--fg);
+      border: 1px solid var(--line); border-radius: 8px; padding: 8px; font-size: 14px; }
+    .cfg .desc { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .cfg.disabled { opacity: .45; }
+    .cfg .row { display: flex; align-items: center; gap: 8px; }
+    .cfg input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+    .note-hint { color: var(--warn); font-size: 12px; margin-top: 14px; }
+    @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1><span>tono</span> · canto → cifra</h1>
+    <span class="sub">detecção de nota, tom, campo harmônico e cifra em tempo real</span>
+  </header>
+
+  <div class="controls">
+    <button id="toggle">Cantar</button>
+    <label>BPM <input type="number" id="bpm" value="90" min="40" max="220" /></label>
+    <span class="status" id="status">Pronto</span>
+    <span class="badge" id="deepseek">DeepSeek: —</span>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h2>Nota cantada</h2>
+      <div id="note">—</div>
+      <h2 style="margin-top:18px">Tom estimado</h2>
+      <div id="key"><span class="conf">cante alguns segundos…</span></div>
+    </div>
+    <div class="panel">
+      <h2>Próximo acorde provável</h2>
+      <div id="predict"><span class="sub">cante um compasso ou dois…</span></div>
+      <p class="note-hint" style="color:var(--muted)">
+        Previsão por função harmônica + a progressão que você já cantou.
+        Contorno verde = preditor local; amarelo = refinado pelo DeepSeek.
+      </p>
+    </div>
+  </div>
+
+  <div class="panel" style="margin-top:16px">
+    <h2>Campo harmônico</h2>
+    <div id="field"><span class="sub">aguardando o tom…</span></div>
+  </div>
+
+  <div class="panel" style="margin-top:16px">
+    <h2>Cifra por compasso</h2>
+    <div id="bars"></div>
+    <p class="note-hint">
+      ⚠ Voz solo dá melodia, não harmonia real — a cifra é uma <b>sugestão inferida</b>.
+      Compassos tracejados são provisórios (heurística); contorno verde = refinado pelo DeepSeek.
+    </p>
+  </div>
+
+  <details class="settings">
+    <summary>Configurações — ajuste enquanto canta</summary>
+    <div class="cfg-grid">
+
+      <div class="cfg">
+        <div class="top"><span class="name">Aprendizado do loop (λ)</span><span class="val" id="lambdaVal">2.0</span></div>
+        <input type="range" id="lambda" min="0" max="6" step="0.5" value="2" />
+        <span class="desc">Quão rápido ele passa a confiar no padrão da <b>própria música</b> em vez da teoria. Alto = pega o refrão em 1–2 repetições, mas uma nota desafinada pesa mais. Baixo = mais fiel à teoria harmônica.</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Peso da melodia (β)</span><span class="val" id="betaVal">1.5</span></div>
+        <input type="range" id="beta" min="0" max="4" step="0.5" value="1.5" />
+        <span class="desc">Quanto as notas que você está cantando <b>agora</b> puxam a escolha do próximo acorde, além da progressão. 0 = ignora a melodia e decide só pela sequência de acordes.</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Opções mostradas</span><span class="val" id="topKVal">3</span></div>
+        <input type="range" id="topK" min="1" max="5" step="1" value="3" />
+        <span class="desc">Quantos acordes candidatos aparecem na previsão. O 1º é o mais provável; os outros são alternativas do campo harmônico com a % de chance.</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Batidas por compasso</span><span class="val" id="beatsVal">4</span></div>
+        <select id="beatsPerBar">
+          <option value="2">2 (ex.: marcha)</option>
+          <option value="3">3 (ex.: valsa)</option>
+          <option value="4" selected>4 (padrão)</option>
+          <option value="6">6 (ex.: 6/8)</option>
+        </select>
+        <span class="desc">Define o tamanho do compasso — ou seja, de quanto em quanto tempo ele fecha um acorde e prevê o próximo. Combine com o andamento (BPM) da música.</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Andamento (BPM)</span><span class="val" id="bpm2Val">90</span></div>
+        <input type="range" id="bpm2" min="40" max="220" step="1" value="90" />
+        <span class="desc">Velocidade da música em batidas por minuto. Junto com as batidas por compasso, determina quando cada acorde é resolvido. (Espelha o BPM do topo.)</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Rapidez para achar o tom</span><span class="val" id="keyMinWeightVal">2.5</span></div>
+        <input type="range" id="keyMinWeight" min="0.5" max="8" step="0.5" value="2.5" />
+        <span class="desc">Segundos de <b>canto acumulado</b> antes do primeiro palpite de tom (só conta tempo com voz detectada, então na prática demora mais que isso). Baixo = responde rápido, porém pode errar o tom no começo. Alto = espera mais e acerta mais.</span>
+      </div>
+
+      <div class="cfg">
+        <div class="top"><span class="name">Sensibilidade a mudança de tom</span><span class="val" id="keyDecayVal">0</span></div>
+        <input type="range" id="keyDecay" min="0" max="0.05" step="0.005" value="0" />
+        <span class="desc">0 = assume <b>um tom só</b> na música inteira (mais estável e preciso). Maior = acompanha modulações/mudanças de tom, mas fica mais instável e pode "trocar de campo" à toa.</span>
+      </div>
+
+      <div class="cfg" id="dsToggleCfg">
+        <div class="top"><span class="name">Refino por IA (DeepSeek)</span></div>
+        <label class="row"><input type="checkbox" id="deepseekOn" /> <span id="dsToggleLabel">usar IA para refinar a previsão</span></label>
+        <span class="desc">Deixa um modelo de IA revisar a previsão local, admitindo dominantes secundárias, empréstimo modal e cadências. <b>Desligado por padrão:</b> a resposta leva de 4 a 11 s, ou seja, chega alguns compassos depois — serve como segunda opinião, não para acompanhar ao vivo. O preditor local continua instantâneo de qualquer forma.</span>
+      </div>
+
+      <div class="cfg" id="dsModelCfg">
+        <div class="top"><span class="name">Modelo de IA</span></div>
+        <select id="deepseekModel">
+          <option value="flash" selected>flash — rápido e barato</option>
+          <option value="pro">pro — raciocínio mais forte</option>
+        </select>
+        <span class="desc"><b>flash</b>: resposta quase imediata, ideal para tempo real. <b>pro</b>: harmonia mais sofisticada (reharmonizações), porém mais lento e caro. Sem efeito se o refino por IA estiver desligado.</span>
+      </div>
+
+    </div>
+  </details>
+
+  <script src="app.js"></script>
+</body>
+</html>
