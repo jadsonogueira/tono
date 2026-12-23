@@ -75,6 +75,18 @@ class _YinDetector:
         else:
             i = int(np.argmin(cmnd))
 
+        # Correção de erro de oitava para baixo: o CMND costuma ter um
+        # mínimo quase tão bom no dobro da frequência (metade do período),
+        # e o YIN às vezes prende no período maior (oitava abaixo) por ele
+        # cruzar o limiar primeiro. Prefere o candidato mais agudo quando os
+        # dois mínimos são comparáveis — mesma ideia do pYIN (Mauch & Dixon,
+        # 2014), que mantém vários candidatos de período em vez de um só.
+        half_period = taus[i] / 2.0
+        if half_period >= YIN_TAU_MIN:
+            j = int(round(half_period)) - YIN_TAU_MIN
+            if 0 <= j < len(cmnd) and cmnd[j] <= cmnd[i] * 1.1:
+                i = j
+
         if cmnd[i] > 0.6:  # nenhum período confiável
             return None
 

@@ -83,7 +83,35 @@ docker compose up -d tono
 - **2** Tom + campo harmônico ✅
 - **3** Acorde heurístico por compasso ✅
 - **4** DeepSeek refina a cifra ✅ (ativa com a chave)
-- **5** Polimento: CREPE, beat tracking real, exportação — futuro
+- **5** Qualidade de previsão e detecção de tom ✅ — ver abaixo
+- **6** Polimento: CREPE, beat tracking real, exportação — futuro
+
+### Fase 5 — melhorias de previsão/tom (fundamentadas em teoria musical/MIR)
+
+- **Perfis de tom empíricos**: perfis de Temperley/"Kostka-Payne" (1999) como
+  padrão em vez de Krumhansl-Kessler puro, selecionável por `keyProfile`
+  ("krumhansl" | "temperley"); confiança agora é um posterior softmax sobre
+  as 24 correlações, não mais uma fórmula ad hoc.
+- **Histerese na troca de tom**: exige `KEY_SWITCH_CONFIRMATIONS` reavaliações
+  seguidas concordando antes de trocar campo/memória (evita flicker); a 1ª
+  detecção continua instantânea.
+- **Notas de passagem/bordadura**: notas fora do acorde que se encaixam no
+  padrão clássico de passagem/bordadura (aproximadas e abandonadas por grau
+  conjunto) quase não penalizam mais o acorde — antes toda nota "estranha"
+  levava a mesma penalidade fixa.
+- **Acordes emprestados** (bIII, bVI, bVII): adicionados ao campo expandido,
+  com base em estatísticas de corpus de rock/pop (de Clercq & Temperley,
+  2011) que mostram bVII como um dos acordes pós-tônica mais comuns.
+- **Suavização por Viterbi**: janela deslizante (`viterbiWindow`, padrão 4
+  compassos) corrige retroativamente o compasso mais antigo da janela usando
+  contexto futuro, em vez de decisão gulosa compasso a compasso.
+- **Cadência de frase**: reforça V/vii°→I quando o compasso-alvo inicia uma
+  frase nova (`phraseLen`, padrão 4 compassos).
+- **Correção de erro de oitava no YIN**: prefere o candidato de frequência
+  mais aguda quando dois mínimos do CMND são comparáveis (mesma lógica do
+  pYIN de Mauch & Dixon, 2014).
+- **Viés de resolução melódica**: usa a última nota cantada para reforçar
+  acordes que contêm o alvo de resolução esperado (sensível→tônica, 4ª→3ª).
 
 ## Critérios de aceitação
 
